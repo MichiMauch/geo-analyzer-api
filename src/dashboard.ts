@@ -40,6 +40,15 @@ export const DASHBOARD_HTML = `<!doctype html>
   .updated { font-size:12px; color:var(--muted); margin-top:6px; }
   canvas { max-height:300px; }
   .err { color:#b91c1c; }
+  .section-title { margin:34px 0 4px; font-size:18px; font-weight:700; }
+  .section-sub { color:var(--muted); font-size:13px; margin:0 0 16px; }
+  table.list { width:100%; border-collapse:collapse; font-size:13px; }
+  table.list th { text-align:left; color:var(--muted); font-weight:500; padding:6px 8px; border-bottom:1px solid var(--line); }
+  table.list td { padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  table.list td.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  table.list td.url { max-width:420px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  table.list a { color:var(--teal-d); text-decoration:none; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; background:#f1f5f9; color:var(--muted); }
 </style>
 </head>
 <body>
@@ -73,6 +82,18 @@ export const DASHBOARD_HTML = `<!doctype html>
   </section>
 
   <div class="updated" id="updated"></div>
+
+  <h2 class="section-title">Online-Checks</h2>
+  <p class="section-sub">Prüfungen auf geo.mauch.rocks/check, letzte 30 Tage · Daten werden nach 12 Monaten gelöscht</p>
+  <section class="kpis" id="oc-kpis"></section>
+  <section class="card"><h2>Checks pro Tag</h2><canvas id="ocChart"></canvas></section>
+  <div class="grid">
+    <section class="card"><h2>Bewertungsverteilung</h2><div id="oc-ratings"></div></section>
+    <section class="card"><h2>Fehler</h2><div id="oc-errors"></div></section>
+  </div>
+  <section class="card"><h2>Häufigste Befunde</h2><div id="oc-findings"></div></section>
+  <section class="card"><h2>Meistgeprüfte Domains</h2><div id="oc-hosts"></div></section>
+  <section class="card"><h2>Letzte Checks</h2><div id="oc-recent"></div></section>
 </main>
 
 <script>
@@ -188,6 +209,79 @@ export const DASHBOARD_HTML = `<!doctype html>
   });
 
   loadHistory(90);
+
+  // --- Online checks (protected endpoint, same basic auth as this page) ---
+  var ERROR_LABELS = { blocked:'Adresse gesperrt', robots:'robots.txt verbietet', unreachable:'Nicht erreichbar', http_error:'HTTP-Fehler', not_html:'Kein HTML', timeout:'Zeitüberschreitung', busy:'Ausgelastet', domain_limit:'Tageslimit Domain', failed:'Fehlgeschlagen' };
+  function cell(tr, text, cls, href){
+    var td = document.createElement('td'); if (cls) td.className = cls;
+    if (href) { var a = document.createElement('a'); a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = text; td.appendChild(a); }
+    else td.textContent = text;
+    td.title = text; tr.appendChild(td);
+  }
+  function table(box, heads, rows){
+    var t = document.createElement('table'); t.className = 'list';
+    var h = document.createElement('tr');
+    heads.forEach(function(x){ var th = document.createElement('th'); th.textContent = x; h.appendChild(th); });
+    t.appendChild(h); rows.forEach(function(r){ t.appendChild(r); }); box.innerHTML = ''; box.appendChild(t);
+  }
+  var ocChart = null;
+  function renderOnline(d){
+    if (d.missing || !d.checks) {
+      el('oc-kpis').innerHTML = '<p class="section-sub">Noch keine Online-Checks gespeichert.</p>';
+      if (d.missing) return;
+    }
+    var tiles = [
+      { v: d.checks, l: 'Checks' },
+      { v: d.hosts, l: 'Domains' },
+      { v: d.avgScore === null ? '–' : d.avgScore + ' / 30', l: 'Ø Score (frisch)' },
+      { v: d.cached, l: 'Aus dem Cache' },
+      { v: d.errors, l: 'Fehler' },
+      { v: d.avgSeconds === null ? '–' : d.avgSeconds + ' s', l: 'Ø Dauer' }
+    ];
+    var box = el('oc-kpis'); box.innerHTML = '';
+    tiles.forEach(function(t){
+      var k = document.createElement('div'); k.className = 'kpi';
+      var v = document.createElement('div'); v.className = 'v'; v.textContent = t.v;
+      var l = document.createElement('div'); l.className = 'l'; l.textContent = t.l;
+      k.appendChild(v); k.appendChild(l); box.appendChild(k);
+    });
+    if (ocChart) ocChart.destroy();
+    ocChart = new Chart(el('ocChart').getContext('2d'), {
+      type: 'bar',
+      data: { labels: d.perDay.map(function(p){ var x = p.day.slice(5).split('-'); return x[1] + '.' + x[0]; }),
+              datasets: [{ label:'Checks', data: d.perDay.map(function(p){ return p.checks; }), backgroundColor:'rgba(13,148,136,.35)', borderColor:'#0d9488', borderWidth:1 }] },
+      options: { responsive:true, maintainAspectRatio:false, plugins:{ legend:{ display:false } }, scales:{ y:{ beginAtZero:true, ticks:{ precision:0 } } } }
+    });
+    var rb = el('oc-ratings'); rb.innerHTML = '';
+    var total = 0; RATING_ORDER.forEach(function(k){ total += (d.ratingDistribution[k] || 0); });
+    RATING_ORDER.forEach(function(k){
+      var n = d.ratingDistribution[k] || 0, pct = total ? n / total * 100 : 0;
+      rb.appendChild(barRow(RATING_LABELS[k], pct, n + ' (' + Math.round(pct) + '%)', RATING_COLORS[k]));
+    });
+    var eb = el('oc-errors'); eb.innerHTML = '';
+    var maxE = d.errorCodes.reduce(function(m, e){ return Math.max(m, e.count); }, 0);
+    if (!d.errorCodes.length) eb.innerHTML = '<p class="section-sub">Keine Fehler.</p>';
+    d.errorCodes.forEach(function(e){ eb.appendChild(barRow(ERROR_LABELS[e.code] || e.code, maxE ? e.count / maxE * 100 : 0, String(e.count), '#94a3b8')); });
+    var fb = el('oc-findings'); fb.innerHTML = '';
+    d.topFindings.forEach(function(f){ fb.appendChild(barRow(pretty(f.key), f.pct, f.count + ' (' + f.pct + '%)')); });
+    table(el('oc-hosts'), ['Domain', 'Checks', 'Ø Score', 'Zuletzt'], d.topHosts.map(function(h){
+      var tr = document.createElement('tr');
+      cell(tr, h.host, 'url', 'https://' + h.host); cell(tr, String(h.checks), 'num');
+      cell(tr, h.avgScore === null ? '–' : String(h.avgScore), 'num'); cell(tr, new Date(h.last).toLocaleString('de-CH'), 'num');
+      return tr;
+    }));
+    table(el('oc-recent'), ['Zeit', 'Adresse', 'Ergebnis'], d.recent.map(function(r){
+      var tr = document.createElement('tr');
+      cell(tr, new Date(r.created_at).toLocaleString('de-CH'), 'num');
+      cell(tr, r.final_url || r.url, 'url', r.final_url || r.url);
+      cell(tr, r.status === 'ok' ? (r.score + ' · ' + (RATING_LABELS[r.rating_level] || r.rating_level) + (r.cached ? ' · Cache' : '')) : (ERROR_LABELS[r.error_code] || r.error_code), 'num');
+      return tr;
+    }));
+  }
+  fetch('/dashboard/online-checks?days=30', { credentials: 'same-origin' })
+    .then(function(r){ if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(renderOnline)
+    .catch(function(){ el('oc-kpis').innerHTML = '<p class="err">Online-Checks konnten nicht geladen werden.</p>'; });
 </script>
 </body>
 </html>`;

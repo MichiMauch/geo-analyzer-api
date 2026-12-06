@@ -1,5 +1,5 @@
 import { serve } from '@hono/node-server';
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
 import { basicAuth } from 'hono/basic-auth';
 import pg from 'pg';
@@ -168,6 +168,76 @@ async function computeStats(): Promise<Stats> {
   };
 }
 
+// --- Online checks (geo.mauch.rocks/check) ----------------------------------
+//
+// Written by the check service (geo-chrome-ext, server/db.ts) into the same
+// database; it owns the table and its 12-month retention. Unlike `analyses`
+// these rows carry the checked address, so they are served behind the
+// dashboard's basic auth only, never through the public /v1 endpoints.
+
+async function getOnlineChecks(days: number) {
+  const since = `now() - ($1 || ' days')::interval`;
+  const fresh = `status = 'ok' AND NOT cached`;
+  try {
+    const [totals, perDay, ratings, errors, hosts, findings, recent] = await Promise.all([
+      pool.query(
+        `SELECT count(*)::int AS checks,
+                count(*) FILTER (WHERE cached)::int AS cached,
+                count(*) FILTER (WHERE status = 'error')::int AS errors,
+                count(DISTINCT host)::int AS hosts,
+                round(avg(score) FILTER (WHERE ${fresh})::numeric, 1) AS avg_score,
+                round(avg(duration_ms) FILTER (WHERE ${fresh}))::int AS avg_ms
+           FROM online_checks WHERE created_at >= ${since}`,
+        [days]
+      ),
+      pool.query(
+        `SELECT to_char(d, 'YYYY-MM-DD') AS day, count(o.id)::int AS checks
+           FROM generate_series(date_trunc('day', now() - ($1 || ' days')::interval), date_trunc('day', now()), '1 day') d
+           LEFT JOIN online_checks o ON date_trunc('day', o.created_at) = d
+          GROUP BY d ORDER BY d`,
+        [days]
+      ),
+      pool.query(`SELECT rating_level, count(*)::int AS n FROM online_checks WHERE created_at >= ${since} AND ${fresh} GROUP BY rating_level`, [days]),
+      pool.query(`SELECT error_code, count(*)::int AS n FROM online_checks WHERE created_at >= ${since} AND status = 'error' GROUP BY error_code ORDER BY n DESC`, [days]),
+      pool.query(
+        `SELECT host, count(*)::int AS checks, round(avg(score) FILTER (WHERE ${fresh})::numeric, 1) AS avg_score, max(created_at) AS last
+           FROM online_checks WHERE created_at >= ${since} GROUP BY host ORDER BY checks DESC, last DESC LIMIT 20`,
+        [days]
+      ),
+      pool.query(
+        `SELECT key, count(*)::int AS n FROM online_checks, unnest(findings) AS key
+          WHERE created_at >= ${since} AND ${fresh} GROUP BY key ORDER BY n DESC LIMIT 15`,
+        [days]
+      ),
+      pool.query(
+        `SELECT created_at, url, final_url, status, error_code, cached, score, rating_level
+           FROM online_checks ORDER BY created_at DESC LIMIT 30`
+      ),
+    ]);
+    const t = totals.rows[0];
+    const freshCount = ratings.rows.reduce((sum, r) => sum + r.n, 0);
+    return {
+      days,
+      checks: t.checks,
+      cached: t.cached,
+      errors: t.errors,
+      hosts: t.hosts,
+      avgScore: t.avg_score === null ? null : Number(t.avg_score),
+      avgSeconds: t.avg_ms === null ? null : Math.round(t.avg_ms / 100) / 10,
+      perDay: perDay.rows,
+      ratingDistribution: Object.fromEntries(ratings.rows.map((r) => [r.rating_level, r.n])),
+      errorCodes: errors.rows.map((r) => ({ code: r.error_code, count: r.n })),
+      topHosts: hosts.rows.map((r) => ({ host: r.host, checks: r.checks, avgScore: r.avg_score === null ? null : Number(r.avg_score), last: r.last })),
+      topFindings: findings.rows.map((r) => ({ key: r.key, count: r.n, pct: freshCount ? Math.round((r.n / freshCount) * 1000) / 10 : 0 })),
+      recent: recent.rows,
+    };
+  } catch (err) {
+    // The check service creates the table; until its first start there is none
+    if ((err as { code?: string }).code === '42P01') return { days, checks: 0, missing: true };
+    throw err;
+  }
+}
+
 // --- History (time series, derived from created_at) --------------------------
 
 interface HistoryPoint {
@@ -279,13 +349,27 @@ app.get('/v1/stats/history', async (c) => {
 const DASH_USER = process.env.DASHBOARD_USER;
 const DASH_PASS = process.env.DASHBOARD_PASSWORD;
 
-app.use('/dashboard', async (c, next) => {
+const dashboardAuth: MiddlewareHandler = async (c, next) => {
   if (!DASH_USER || !DASH_PASS) {
     return c.text('Dashboard auth not configured', 503);
   }
   return basicAuth({ username: DASH_USER, password: DASH_PASS })(c, next);
-});
+};
+app.use('/dashboard', dashboardAuth);
+// Data behind the page that is not anonymous (online checks carry addresses)
+app.use('/dashboard/*', dashboardAuth);
 app.get('/dashboard', (c) => c.html(DASHBOARD_HTML));
+
+app.get('/dashboard/online-checks', async (c) => {
+  const days = Math.min(365, Math.max(1, parseInt(c.req.query('days') || '30', 10) || 30));
+  try {
+    c.header('Cache-Control', 'no-store');
+    return c.json(await getOnlineChecks(days));
+  } catch (err) {
+    console.error('online checks failed:', err);
+    return c.json({ error: 'failed' }, 500);
+  }
+});
 
 const port = parseInt(process.env.PORT || '3000', 10);
 
